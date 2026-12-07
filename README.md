@@ -1,6 +1,6 @@
 # 🔍 Correcteur Gemini Nano
 
-[![Version](https://img.shields.io/badge/version-1.0-blue.svg)](https://www.gameandme.fr)
+[![Version](https://img.shields.io/badge/version-2.0-blue.svg)](https://www.gameandme.fr)
 [![Manifest](https://img.shields.io/badge/manifest-v3-green.svg)](https://developer.chrome.com/docs/extensions/mv3/intro/)
 [![AI](https://img.shields.io/badge/AI-Gemini_Nano-orange.svg)](https://developer.chrome.com/docs/ai/built-in-ai)
 
@@ -15,7 +15,8 @@
 - 🚀 **Performance Native** : Latence quasi nulle grâce à l'exécution on-device.
 - 🔄 **Comparateur Intelligent** : Basculez entre la version originale et corrigée d'un clic pour garder le contrôle.
 - 📊 **Feedback Visuel** : Affichage précis du nombre de fautes corrigées directement sous le champ de saisie.
-- 🛠️ **Injection Dynamique** : Compatible avec les sites web modernes (React, Vue, etc.) grâce à une détection active des champs `textarea`.
+- 🖱️ **Clic droit, partout** : Corrigez n'importe quel champ (`textarea`, champ texte, éditeur riche `contenteditable` comme Gmail) depuis le menu contextuel, sur tous les sites, sans bouton qui gêne la saisie.
+- ↩️ **Ctrl+Z natif** : Le texte est remplacé via l'édition native du navigateur, compatible React/Vue et annulable.
 
 ---
 
@@ -46,12 +47,18 @@ Cette extension utilise les fonctionnalités de l'IA intégrée ("Built-in AI") 
 
 ## 🖥️ Utilisation
 
-L'extension ajoute automatiquement deux boutons en haut à droite de chaque `textarea` :
+Faites un **clic droit** dans un champ de texte :
 
-1.  **Corriger** (Bouton Bleu) : Lance l'analyse IA et remplace le texte.
-2.  **Avant/Après** (Bouton Orange) : Apparaît après une correction pour vous permettre de comparer les modifications.
+1.  **Corriger avec Gemini Nano** : lance l'analyse IA et remplace le texte du champ.
+2.  **Revenir au texte d'origine** / **Rétablir la correction** : apparaît uniquement sur un champ déjà corrigé, pour comparer les deux versions. L'entrée disparaît si vous retouchez le texte entre-temps (Ctrl+Z reste disponible).
 
-Un bandeau d'information bleu sous le champ vous indiquera le nombre de fautes traitées.
+**Raccourci clavier** : `Alt+G`, le curseur dans le champ, lance directement la correction. `Ctrl+Z` l'annule.
+
+Le raccourci fonctionne dans tout champ de texte, y compris dans les iframes.
+
+Une notification en bas à droite indique la progression puis le nombre de fautes corrigées. Si vous continuez à taper pendant la correction, votre saisie n'est pas écrasée.
+
+Les champs mot de passe et en lecture seule sont ignorés.
 
 ---
 
@@ -59,8 +66,8 @@ Un bandeau d'information bleu sous le champ vous indiquera le nombre de fautes t
 
 - **Moteur** : Gemini Nano via `navigator.ai.languageModel`.
 - **Système de Prompt** : Utilise un `systemPrompt` strict pour garantir que seule la correction est renvoyée, sans bavardage de l'IA.
-- **UI** : Boutons injectés en `position: absolute` avec un `z-index` élevé pour garantir la visibilité sur tous les sites.
-- **Monitoring** : Intervalle de scrutation d'une seconde pour supporter le chargement asynchrone des formulaires.
+- **UI** : Menu contextuel natif (`contexts: ["editable"]`), notification isolée en Shadow DOM (aucun conflit avec le CSS des sites).
+- **Iframes** : Content script injecté dans toutes les frames ; l'action cible la frame où le clic droit a eu lieu.
 
 ---
 

@@ -1,381 +1,380 @@
-console.log("\ud83d\udd0d Gemini Correcteur : Mode Dual-Button activ\u00e9");
+// Correcteur Gemini Nano — content script.
+// Pas d'UI injectée dans les champs : les actions arrivent du menu contextuel (background.js).
+(() => {
+  // Peut être réinjecté via chrome.scripting. Un script orphelin (extension mise à jour) ne compte pas.
+  if (window.__geminiCorrecteurLoaded && window.__geminiCorrecteurRuntime?.()) return;
+  window.__geminiCorrecteurLoaded = true;
+  window.__geminiCorrecteurRuntime = () => { try { return !!chrome.runtime?.id; } catch (e) { return false; } };
 
-let isEnabled = false;
-const originalTexts = new Map();
+  const TEXT_INPUT_TYPES = new Set(['text', 'search', 'url', '']);
 
-// Vérifie si le domaine actuel correspond à une exception
-function isDomainMatch(currentHost, exceptionDomain) {
-  if (!currentHost || !exceptionDomain) return false;
-  const current = currentHost.toLowerCase();
-  const target = exceptionDomain.toLowerCase();
-  return current === target || current.endsWith('.' + target);
-}
+  // Par élément : { original, corrected, displayed (texte relu après écriture), showing: 'original' | 'corrected' }
+  const history = new WeakMap();
+  const busy = new WeakSet();
+  let lastContextTarget = null;
+  let sawContextMenu = false;
 
-// Détermine si l'extension doit être activée sur la page courante
-function checkEnabled(mode, domains) {
-  const currentHost = window.location.hostname;
-  if (!currentHost) return false;
-  
-  const isExcluded = domains.some(d => isDomainMatch(currentHost, d));
-  if (mode === 'whitelist') {
-    return isExcluded; // Active uniquement si présente dans la liste blanche
-  } else {
-    return !isExcluded; // Active partout sauf si présente dans la liste noire
+  // On mémorise le champ sur lequel le clic droit a eu lieu (phase de capture : avant les handlers de la page).
+  document.addEventListener('contextmenu', (e) => {
+    sawContextMenu = true;
+    lastContextTarget = resolveEditable(e.composedPath()[0] || e.target);
+    sendMenuState(lastContextTarget);
+  }, true);
+
+  // L'entrée « avant / après » n'apparaît que sur un champ déjà corrigé. L'état est envoyé dès le
+  // mousedown du clic droit pour que le menu soit à jour avant de s'ouvrir, puis confirmé au contextmenu.
+  document.addEventListener('mousedown', (e) => {
+    if (e.button === 2) sendMenuState(resolveEditable(e.composedPath()[0] || e.target));
+  }, true);
+
+  // null : rien à comparer ; sinon la version actuellement affichée.
+  function toggleState(el) {
+    const entry = el && history.get(el);
+    if (!entry || busy.has(el)) return null;
+    return getElementText(el) === entry.displayed ? entry.showing : null;
   }
-}
 
-// Initialisation de l'état
-chrome.storage.local.get(['mode', 'domains']).then((result) => {
-  const mode = result.mode || 'blacklist';
-  const domains = result.domains || [];
-  
-  isEnabled = checkEnabled(mode, domains);
-  if (isEnabled) {
-    injectButtons();
-  } else {
-    removeButtons();
-  }
-});
-
-chrome.storage.onChanged.addListener((changes) => {
-  if (changes.mode || changes.domains) {
-    chrome.storage.local.get(['mode', 'domains']).then((result) => {
-      const mode = result.mode || 'blacklist';
-      const domains = result.domains || [];
-      
-      const newEnabled = checkEnabled(mode, domains);
-      if (newEnabled !== isEnabled) {
-        isEnabled = newEnabled;
-        if (isEnabled) {
-          injectButtons();
-        } else {
-          removeButtons();
-        }
-      }
-    });
-  }
-});
-
-function removeButtons() {
-  document.querySelectorAll('.gemini-btn-container, .gemini-stats').forEach(el => el.remove());
-  document.querySelectorAll('textarea, [contenteditable="true"]').forEach(el => {
-    delete el.dataset.geminiId;
-    delete el.dataset.geminiStatsId;
-    delete el.dataset.geminiCorrected;
-    
-    if (el._geminiResizeObserver) {
-      el._geminiResizeObserver.disconnect();
-      delete el._geminiResizeObserver;
-    }
-  });
-}
-
-// Icône de l'extension (Dictionnaire PNG base64)
-const DICTIONARY_ICON = `data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAABz0lEQVR4nO3cMU7cQBiAUTZKBweIlNuEK6WCOnQ5EpwjJ0iZCuqkShMtEUI747G/98otMPJ8/B683r26AgAAAAAAAAAAAI7gNOtAX749/551rNX9+PV89vWf3z9NW4+/Po4+gIVf24eRP9zir29YABZ/H4YEYPHfZ4vzNnwP8K/Hu+vZh1zO56/nN4FbuPgEeK3ix7tri/8Gs6fA0E0g65sSgL/8dZkAcQKIE0CcAOIEECeAOAHECSBOAHECiBNAnADiBBAngDgBxE1/JOx/bh9etv4VLmYvz0CYAHECiBNA3FJ7gL1cN4/EBIgTQJwA4gQQJ4A4AcQJIE4AcQKIE0DcUreCvR08nwkQJ4A4AcQttQfYy3XzSEyAOAHECSBOAHECiBNAnADiBBAngDgBxC11K3jLt4Ort6FNgDgBxAkgbqk9QPU6vCUTIE4AcQKIE0CcAOIEECeAOAHECSBOAHECiBNAnADiBBAngDgBxAkgTgBxAogTQJwA4gQQJ4A4AcRNCeBI3wF8NCZA3MUDeLq/OZ17/fbhxSR4g9fO3yjTPxsogrUMuQTMrvgotjhvw/YAItiHoZtAEaxv+H8BT/c3JyEAAAAAAAAAAMAkfwBaSz9XyzzNhAAAAABJRU5ErkJggg==`;
-
-async function getGeminiResponse(text) {
-  if (!text) return text;
-  
-  try {
-    let modelFactory = window.ai?.languageModel || navigator.ai?.languageModel || (typeof LanguageModel !== 'undefined' ? LanguageModel : null);
-    if (!modelFactory) return null;
-    
-    const session = await modelFactory.create({
-      systemPrompt: "Tu es un correcteur d'orthographe, de grammaire et de typographie. Ta mission est de corriger le texte fourni en veillant imp\u00e9rativement \u00e0 ajouter une majuscule en d\u00e9but de phrase et la ponctuation finale n\u00e9cessaire (comme un point) si elle est manquante. Tu dois renvoyer UNIQUEMENT le texte corrig\u00e9, sur une seule ligne. Aucun saut de ligne, aucun commentaire, aucun pr\u00e9ambule, aucun gras."
-    });
-
-    const lines = text.split('\n');
-    const correctedLines = [];
-
-    for (const line of lines) {
-      if (line.trim() === '') {
-        // Preserver exactement les lignes vides sans appeler l'IA
-        correctedLines.push(line);
-      } else {
-        const prompt = `Corrige l'orthographe, la grammaire et la typographie de ce texte, et renvoie uniquement la correction sur une seule ligne : "${line}"`;
-        const result = await session.prompt(prompt);
-        const cleanedResult = result.trim()
-          .replace(/^\*\*.*?\*\*\s*/i, '')
-          .replace(/^Voici la version corrig\u00e9e\s*:\s*/i, '')
-          .replace(/^Version corrig\u00e9e\s*:\s*/i, '')
-          .replace(/^"(.*)"$/, '$1')
-          .replace(/\r?\n/g, ' ') // Securite pour supprimer tout retour chariot
-          .trim();
-        
-        correctedLines.push(cleanedResult);
-      }
-    }
-
-    if (session.destroy) session.destroy();
-    return correctedLines.join('\n');
-  } catch (err) {
-    console.error("Gemini Correcteur - Erreur lors de la correction :", err);
-    return null;
-  }
-}
-
-function getElementText(el) {
-  if (el.tagName === 'TEXTAREA') {
-    return el.value;
-  }
-  return getTextFromContentEditable(el);
-}
-
-function getTextFromContentEditable(el) {
-  function walk(node) {
-    if (node.nodeType === Node.ELEMENT_NODE) {
-      if (node.getAttribute('contenteditable') === 'false') {
-        return '';
-      }
-      if (node.tagName === 'BR') {
-        return '\n';
-      }
-    }
-    if (node.nodeType === Node.TEXT_NODE) {
-      return node.nodeValue;
-    }
-    
-    let text = '';
-    let isBlock = false;
-    if (node.nodeType === Node.ELEMENT_NODE) {
-      const display = window.getComputedStyle(node).display;
-      if (display === 'block' || node.tagName === 'DIV' || node.tagName === 'P') {
-        isBlock = true;
-      }
-    }
-    
-    for (let child of node.childNodes) {
-      text += walk(child);
-    }
-    
-    if (isBlock && text && !text.endsWith('\n')) {
-      text += '\n';
-    }
-    
-    return text;
-  }
-  
-  return walk(el).trim();
-}
-
-function setElementText(el, text) {
-  if (el.tagName === 'TEXTAREA') {
-    el.value = text;
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-  } else {
-    el.focus();
+  function sendMenuState(el) {
     try {
-      const selection = window.getSelection();
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      selection.removeAllRanges();
-      selection.addRange(range);
-      
-      if (!document.execCommand('insertText', false, text)) {
-        el.innerText = text;
-      }
+      chrome.runtime.sendMessage({ type: 'gemini-menu-state', toggle: toggleState(el) }).catch(() => {});
     } catch (e) {
-      console.error("Gemini Correcteur - Erreur lors de l'\u00e9criture dans le contenteditable :", e);
+      // Script orphelin après une mise à jour de l'extension : rien à faire.
+    }
+  }
+
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (!msg || msg.type !== 'gemini-action') return;
+    // Repli sur le focus uniquement si le script a été injecté après le clic droit.
+    const el = sawContextMenu ? lastContextTarget : resolveEditable(deepActiveElement());
+    sawContextMenu = false; // cible consommée : jamais réutilisée pour un clic droit suivant non capté
+    lastContextTarget = null;
+    if (!el) {
+      toast('Ce type de champ n\'est pas pris en charge (mot de passe, e-mail, lecture seule…).', 'info');
+      return;
+    }
+    run(msg.action, el);
+  });
+
+  // Raccourci Alt+G (Maj tolérée) : corrige le champ qui a le focus. Ctrl+Z natif annule la correction.
+  // Écoutés ici plutôt que via chrome.commands : rien à attribuer côté Chrome, actifs dès l'installation.
+  const KEY_ACTIONS = { g: 'correct' };
+  window.addEventListener('keydown', (e) => {
+    // ctrlKey exclu : AltGr (Windows) = Ctrl+Alt, réservé à la saisie de caractères.
+    if (!e.altKey || e.ctrlKey || e.metaKey || e.repeat) return;
+    // e.key suit la disposition (AZERTY…) ; e.code en repli quand Option (macOS) produit un autre caractère.
+    const letter = /^[a-z]$/i.test(e.key) ? e.key.toLowerCase()
+      : (/^Key[A-Z]$/.test(e.code) ? e.code.slice(3).toLowerCase() : '');
+    const action = KEY_ACTIONS[letter];
+    if (!action) return;
+    const el = resolveEditable(deepActiveElement());
+    if (!el) return; // hors d'un champ éditable : la touche reste à la page
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    run(action, el);
+  }, true);
+
+  function run(action, el) {
+    if (action === 'correct') correct(el);
+    else if (action === 'toggle') toggle(el);
+  }
+
+  // ---------- Résolution du champ ----------
+
+  function deepActiveElement() {
+    let el = document.activeElement;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+    return el;
+  }
+
+  function resolveEditable(node) {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) node = node?.parentElement;
+    if (!node) return null;
+
+    if (node.tagName === 'TEXTAREA') return node.readOnly || node.disabled ? null : node;
+    if (node.tagName === 'INPUT') {
+      // Jamais les mots de passe ni les champs non textuels.
+      const type = (node.getAttribute('type') || '').toLowerCase();
+      if (!TEXT_INPUT_TYPES.has(type) || node.readOnly || node.disabled) return null;
+      return node;
+    }
+    if (!node.isContentEditable) return null;
+
+    // Remonter jusqu'à l'hôte d'édition (racine contenteditable).
+    let host = node;
+    while (host.parentElement && host.parentElement.isContentEditable) host = host.parentElement;
+    return host;
+  }
+
+  const isFormField = (el) => el.tagName === 'TEXTAREA' || el.tagName === 'INPUT';
+
+  // ---------- Lecture / écriture ----------
+
+  function getElementText(el) {
+    return isFormField(el) ? el.value : getTextFromContentEditable(el);
+  }
+
+  function getTextFromContentEditable(el) {
+    function walk(node) {
+      if (node.nodeType === Node.TEXT_NODE) return node.nodeValue;
+      if (node.nodeType !== Node.ELEMENT_NODE) return '';
+      if (node.getAttribute('contenteditable') === 'false') return '';
+      if (node.tagName === 'BR') return '\n';
+
+      const display = window.getComputedStyle(node).display;
+      const isBlock = display === 'block' || node.tagName === 'DIV' || node.tagName === 'P';
+
+      let text = '';
+      for (const child of node.childNodes) text += walk(child);
+      if (isBlock && text && !text.endsWith('\n')) text += '\n';
+      return text;
+    }
+    return walk(el).trim();
+  }
+
+  // execCommand('insertText') : conserve l'historique Ctrl+Z et notifie les frameworks (React, Vue…).
+  // Renvoie false si le champ n'a pas pu prendre le focus : on n'écrit jamais ailleurs que dans el.
+  function setElementText(el, text) {
+    if (!el.isConnected) return false;
+    el.focus();
+    const active = deepActiveElement();
+    if (active !== el && !(active && el.contains(active))) return false;
+    let inserted = false;
+    try {
+      if (isFormField(el)) {
+        el.select();
+      } else {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      inserted = document.execCommand('insertText', false, text);
+    } catch (e) {
+      console.warn('Correcteur Gemini Nano : insertText indisponible, repli.', e);
+    }
+    if (inserted) return true;
+
+    if (isFormField(el)) {
+      // Setter natif : sinon React ignore la nouvelle valeur.
+      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, text);
+    } else {
       el.innerText = text;
     }
     el.dispatchEvent(new Event('input', { bubbles: true }));
-  }
-}
-
-function positionButtons(el, container, statsDiv) {
-  const parent = el.parentElement;
-  if (!parent) return;
-
-  const parentStyle = window.getComputedStyle(parent);
-  if (parentStyle.position === 'static') {
-    parent.style.position = 'relative';
+    return true;
   }
 
-  const rect = el.getBoundingClientRect();
-  const parentRect = parent.getBoundingClientRect();
-  
-  const top = rect.top - parentRect.top;
-  const right = parentRect.right - rect.right;
-  const left = rect.left - parentRect.left;
-  const width = rect.width;
-  const height = rect.height;
-  
-  // Annuler toute propriété 'left' définie précédemment pour éviter les conflits
-  container.style.left = 'auto';
-  // Aligner précisément le conteneur à 8px du bord droit de l'élément cible
-  container.style.right = (right + 8) + 'px';
-  container.style.top = (top + 5) + 'px';
-
-  if (statsDiv) {
-    statsDiv.style.left = left + 'px';
-    statsDiv.style.top = (top + height + 2) + 'px';
-    statsDiv.style.width = width + 'px';
+  // L'utilisateur est-il passé dans un autre champ pendant la correction ?
+  function userMovedElsewhere(el, activeAtStart) {
+    const active = deepActiveElement();
+    return !!(active && active !== activeAtStart && active !== el && !el.contains(active) && resolveEditable(active));
   }
-}
 
-function countMistakes(original, corrected) {
-  const originalWords = original.trim().split(/\s+/);
-  const correctedWords = corrected.trim().split(/\s+/);
-  let mistakes = 0;
-  const maxLen = Math.max(originalWords.length, correctedWords.length);
-  for (let i = 0; i < maxLen; i++) {
-    if (originalWords[i] !== correctedWords[i]) mistakes++;
+  // ---------- IA ----------
+
+  function getModelFactory() {
+    return window.ai?.languageModel || navigator.ai?.languageModel ||
+      (typeof LanguageModel !== 'undefined' ? LanguageModel : null);
   }
-  return mistakes;
-}
 
-function handleAIAction(el, aiBtn, toggleBtn, statsDiv) {
-  const text = getElementText(el);
-  if (!text) return;
+  async function getGeminiResponse(text) {
+    const modelFactory = getModelFactory();
+    if (!modelFactory) throw new Error('unavailable');
 
-  originalTexts.set(el, text);
-  const originalLabel = aiBtn.innerHTML;
-  aiBtn.innerHTML = '...';
-  aiBtn.disabled = true;
-
-  getGeminiResponse(text).then(corrected => {
-    aiBtn.innerHTML = originalLabel;
-    aiBtn.disabled = false;
-
-    if (corrected && corrected.toLowerCase() !== text.toLowerCase()) {
-      const mistakes = countMistakes(text, corrected);
-      setElementText(el, corrected);
-      
-      // Configuration du bouton Toggle
-      toggleBtn.style.display = 'flex';
-      toggleBtn.innerHTML = 'Avant';
-      toggleBtn.title = 'Voir la version originale';
-      
-      statsDiv.innerHTML = `${mistakes} faute${mistakes > 1 ? 's' : ''} corrig\u00e9e${mistakes > 1 ? 's' : ''}`;
-      statsDiv.style.display = 'block';
-      statsDiv.style.opacity = '1';
-      
-      // Repositionner les boutons après modification de la hauteur du contenu
-      positionButtons(el, toggleBtn.parentElement, statsDiv);
+    if (typeof modelFactory.availability === 'function') {
+      const availability = await modelFactory.availability();
+      if (availability === 'unavailable') throw new Error('unavailable');
+      if (availability === 'downloadable' || availability === 'downloading') {
+        toast('Téléchargement de Gemini Nano en cours, la première correction peut être longue…', 'loading', 0);
+      }
     }
-  });
-}
 
-function injectButtons() {
-  if (!isEnabled) return;
-  document.querySelectorAll('textarea, [contenteditable="true"]').forEach(el => {
-    // Ne pas afficher si l'attribut name est 'q'
-    if (el.getAttribute('name') === 'q') {
-      const containerId = el.dataset.geminiId;
-      const statsId = el.dataset.geminiStatsId;
-      if (containerId) {
-        document.getElementById(containerId)?.remove();
-        delete el.dataset.geminiId;
+    const SYSTEM = "Tu es un correcteur d'orthographe, de grammaire et de typographie. Ta mission est de corriger le texte fourni en veillant impérativement à ajouter une majuscule en début de phrase et la ponctuation finale nécessaire (comme un point) si elle est manquante. Tu dois renvoyer UNIQUEMENT le texte corrigé, sur une seule ligne. Aucun saut de ligne, aucun commentaire, aucun préambule, aucun gras.";
+    // Session de base, puis un clone vierge par ligne : pas de contexte qui s'accumule ni ne déborde entre lignes.
+    const session = await modelFactory.create({ initialPrompts: [{ role: 'system', content: SYSTEM }] });
+
+    try {
+      const correctedLines = [];
+      for (const line of text.split('\n')) {
+        if (line.trim() === '') {
+          correctedLines.push(line); // lignes vides conservées telles quelles
+          continue;
+        }
+        const prompt = `Corrige l'orthographe, la grammaire et la typographie de ce texte, et renvoie uniquement la correction sur une seule ligne : "${line}"`;
+        const lineSession = typeof session.clone === 'function' ? await session.clone() : session;
+        let result;
+        try {
+          result = await lineSession.prompt(prompt);
+        } finally {
+          if (lineSession !== session) lineSession.destroy?.();
+        }
+        correctedLines.push(result.trim()
+          .replace(/^\*\*.*?\*\*\s*/i, '')
+          .replace(/^Voici la version corrigée\s*:\s*/i, '')
+          .replace(/^Version corrigée\s*:\s*/i, '')
+          .replace(/^"(.*)"$/, '$1')
+          .replace(/\r?\n/g, ' ')
+          .trim());
       }
-      if (statsId) {
-        document.getElementById(statsId)?.remove();
-        delete el.dataset.geminiStatsId;
-      }
-      delete el.dataset.geminiCorrected;
-      if (el._geminiResizeObserver) {
-        el._geminiResizeObserver.disconnect();
-        delete el._geminiResizeObserver;
-      }
+      return correctedLines.join('\n');
+    } finally {
+      session.destroy?.();
+    }
+  }
+
+  function countMistakes(original, corrected) {
+    const a = original.trim().split(/\s+/);
+    const b = corrected.trim().split(/\s+/);
+    let mistakes = 0;
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      if (a[i] !== b[i]) mistakes++;
+    }
+    return mistakes;
+  }
+
+  // ---------- Actions ----------
+
+  async function correct(el) {
+    if (busy.has(el)) {
+      toast('Correction déjà en cours…', 'loading');
+      return;
+    }
+    const text = getElementText(el);
+    if (!text.trim()) {
+      toast('Le champ est vide, rien à corriger.', 'info');
       return;
     }
 
-    // Ignorer les éléments internes de notre propre interface
-    if (el.classList.contains('gemini-btn') || el.classList.contains('gemini-stats') || el.classList.contains('gemini-btn-container')) {
-      return;
-    }
+    busy.add(el);
+    const activeAtStart = deepActiveElement();
+    toast('Correction en cours…', 'loading', 0);
+    try {
+      const corrected = await getGeminiResponse(text);
 
-    const containerId = el.dataset.geminiId;
-    const statsId = el.dataset.geminiStatsId;
-
-    if (containerId && statsId) {
-      const existingContainer = document.getElementById(containerId);
-      const existingStats = document.getElementById(statsId);
-      if (existingContainer && existingStats) {
-        positionButtons(el, existingContainer, existingStats);
+      // L'utilisateur a pu continuer à taper pendant la correction : on n'écrase pas sa saisie.
+      if (getElementText(el) !== text) {
+        toast('Texte modifié pendant la correction : rien n\'a été remplacé. Relancez la correction.', 'error');
+        return;
       }
-      return;
-    }
-
-    if (el.offsetWidth === 0) return;
-
-    const id = 'gemini-container-' + Math.random().toString(36).substr(2, 9);
-    const sid = 'gemini-stats-' + Math.random().toString(36).substr(2, 9);
-    el.dataset.geminiId = id;
-    el.dataset.geminiStatsId = sid;
-
-    const container = document.createElement('div');
-    container.id = id;
-    container.className = 'gemini-btn-container';
-    
-    const statsDiv = document.createElement('div');
-    statsDiv.id = sid;
-    statsDiv.className = 'gemini-stats';
-    statsDiv.style.display = 'none';
-
-    // Bouton IA
-    const aiBtn = document.createElement('button');
-    aiBtn.className = 'gemini-btn gemini-ai-btn';
-    aiBtn.innerHTML = `<img src="${DICTIONARY_ICON}" width="16" height="16" style="margin-right:4px"> Corriger`;
-    aiBtn.title = 'Corriger avec Gemini';
-
-    // Bouton Toggle (Avant/Après)
-    const toggleBtn = document.createElement('button');
-    toggleBtn.className = 'gemini-btn gemini-toggle-btn';
-    toggleBtn.innerHTML = 'Avant';
-    toggleBtn.title = 'Voir la version originale';
-    toggleBtn.style.display = 'none';
-
-    toggleBtn.onclick = (e) => {
-      e.preventDefault();
-      const currentText = getElementText(el);
-      const originalText = originalTexts.get(el);
-      
-      if (toggleBtn.innerHTML === 'Avant') {
-        // On stocke la version corrigée avant de remettre l'originale
-        el.dataset.geminiCorrected = currentText;
-        setElementText(el, originalText);
-        toggleBtn.innerHTML = 'Apr\u00e8s';
-        toggleBtn.title = 'Voir la version corrig\u00e9e';
-        statsDiv.style.display = 'none'; // Cache les stats en mode "Avant"
+      if (!corrected || corrected === text) {
+        toast('Aucune faute trouvée.', 'success');
+        return;
+      }
+      if (userMovedElsewhere(el, activeAtStart)) {
+        toast('Vous écrivez dans un autre champ : correction non appliquée. Relancez-la sur le champ voulu.', 'error');
+        return;
+      }
+      if (!setElementText(el, corrected)) {
+        toast('Le champ n\'est plus accessible : correction non appliquée.', 'error');
+        return;
+      }
+      const displayed = getElementText(el);
+      history.set(el, { original: text, corrected: displayed, displayed, showing: 'corrected' });
+      const n = countMistakes(text, corrected);
+      toast(`${n} faute${n > 1 ? 's' : ''} corrigée${n > 1 ? 's' : ''} · clic droit → « Revenir au texte d'origine » pour annuler`, 'success');
+    } catch (err) {
+      if (err && err.message === 'unavailable') {
+        toast('Gemini Nano n\'est pas disponible dans ce navigateur. Voir la configuration dans le README.', 'error', 6000);
+      } else if (err && err.name === 'NotAllowedError') {
+        toast('Gemini Nano est bloqué dans ce cadre (iframe tierce ou geste utilisateur requis).', 'error', 6000);
       } else {
-        setElementText(el, el.dataset.geminiCorrected);
-        toggleBtn.innerHTML = 'Avant';
-        toggleBtn.title = 'Voir la version originale';
-        statsDiv.style.display = 'block'; // Réaffiche les stats en mode "Après"
+        console.error('Correcteur Gemini Nano : erreur lors de la correction', err);
+        toast('La correction a échoué. Réessayez dans un instant.', 'error');
       }
-      
-      // Repositionner les boutons après modification de la hauteur
-      positionButtons(el, container, statsDiv);
-    };
-
-    aiBtn.onclick = (e) => {
-      e.preventDefault();
-      handleAIAction(el, aiBtn, toggleBtn, statsDiv);
-    };
-
-    container.appendChild(toggleBtn);
-    container.appendChild(aiBtn);
-    
-    const parent = el.parentElement;
-    if (parent) {
-      parent.appendChild(container);
-      parent.appendChild(statsDiv);
-      
-      positionButtons(el, container, statsDiv);
-
-      // Utiliser ResizeObserver pour adapter dynamiquement la position et taille lors du redimensionnement
-      try {
-        const resizeObserver = new ResizeObserver(() => {
-          positionButtons(el, container, statsDiv);
-        });
-        resizeObserver.observe(el);
-        el._geminiResizeObserver = resizeObserver;
-      } catch (e) {
-        window.addEventListener('resize', () => positionButtons(el, container, statsDiv), { passive: true });
-      }
+    } finally {
+      busy.delete(el);
     }
-  });
-}
+  }
 
-setInterval(injectButtons, 1000);
-injectButtons();
+  function toggle(el) {
+    const entry = history.get(el);
+    if (!entry) {
+      toast('Aucune correction à annuler sur ce champ.', 'info');
+      return;
+    }
+    if (busy.has(el)) {
+      toast('Correction en cours, patientez…', 'loading');
+      return;
+    }
+
+    if (getElementText(el) !== entry.displayed) {
+      // Texte retouché (ou champ réutilisé, ex. chat vidé après envoi) : basculer écraserait la saisie.
+      history.delete(el);
+      toast('Le texte a été modifié depuis la correction : retour arrière indisponible (Ctrl+Z reste possible).', 'info', 5000);
+      return;
+    }
+
+    if (entry.showing === 'corrected') {
+      if (!setElementText(el, entry.original)) return toast('Le champ n\'est plus accessible.', 'error');
+      entry.showing = 'original';
+      toast('Texte d\'origine affiché.', 'info');
+    } else {
+      if (!setElementText(el, entry.corrected)) return toast('Le champ n\'est plus accessible.', 'error');
+      entry.showing = 'corrected';
+      toast('Version corrigée affichée.', 'success');
+    }
+    entry.displayed = getElementText(el); // relu : l'éditeur peut normaliser le texte inséré
+  }
+
+  // ---------- Toast (Shadow DOM : immunisé contre le CSS de la page) ----------
+
+  let toastHost = null;
+  let toastTimer = null;
+
+  function toast(message, kind = 'info', duration = 3500) {
+    if (!toastHost || !toastHost.isConnected) {
+      toastHost = document.createElement('gemini-correcteur-toast');
+      const root = toastHost.attachShadow({ mode: 'closed' });
+      root.innerHTML = `
+        <style>
+          :host { all: initial; }
+          .t {
+            position: fixed; right: 16px; bottom: 16px; z-index: 2147483647;
+            max-width: min(420px, calc(100vw - 32px));
+            display: flex; align-items: center; gap: 10px;
+            padding: 10px 14px; border-radius: 10px;
+            font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+            color: #1f2937; background: #fff;
+            border: 1px solid #e5e7eb; border-left: 4px solid var(--accent);
+            box-shadow: 0 8px 24px rgba(0,0,0,.14);
+            opacity: 0; transform: translateY(8px);
+            transition: opacity .18s ease, transform .18s ease;
+            pointer-events: none;
+          }
+          .t.show { opacity: 1; transform: none; }
+          .t[data-kind="info"]    { --accent: #4285f4; }
+          .t[data-kind="loading"] { --accent: #4285f4; }
+          .t[data-kind="success"] { --accent: #10b981; }
+          .t[data-kind="error"]   { --accent: #ef4444; }
+          .spin {
+            display: none; flex: none; width: 14px; height: 14px; border-radius: 50%;
+            border: 2px solid #c7d7fb; border-top-color: #4285f4;
+            animation: r .8s linear infinite;
+          }
+          .t[data-kind="loading"] .spin { display: block; }
+          @keyframes r { to { transform: rotate(360deg); } }
+          @media (prefers-color-scheme: dark) {
+            .t { color: #f3f4f6; background: #1f2937; border-color: #374151; }
+          }
+          @media (prefers-reduced-motion: reduce) {
+            .t { transition: none; }
+            .spin { animation-duration: 2.4s; }
+          }
+        </style>
+        <div class="t" role="status" aria-live="polite"><span class="spin" aria-hidden="true"></span><span class="m"></span></div>`;
+      toastHost._box = root.querySelector('.t');
+      toastHost._msg = root.querySelector('.m');
+      document.documentElement.appendChild(toastHost);
+    }
+
+    const box = toastHost._box;
+    toastHost._msg.textContent = message;
+    box.dataset.kind = kind;
+    requestAnimationFrame(() => box.classList.add('show'));
+
+    clearTimeout(toastTimer);
+    if (duration > 0) toastTimer = setTimeout(() => box.classList.remove('show'), duration);
+  }
+})();

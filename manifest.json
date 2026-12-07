@@ -1,29 +1,35 @@
 {
   "manifest_version": 3,
   "name": "Correcteur Gemini Nano",
-  "version": "1.2",
+  "version": "2.0",
   "author": "Yohann Nizon",
   "homepage_url": "https://www.gameandme.fr",
-  "description": "Corrige automatiquement l'orthographe via Gemini Nano dans les textareas.",
+  "description": "Clic droit dans un champ de texte pour corriger l'orthographe avec Gemini Nano, en local.",
   "icons": {
     "16": "icon.png",
     "32": "icon.png",
     "48": "icon.png",
     "128": "icon.png"
   },
-  "permissions": ["storage", "activeTab"],
+  "permissions": [
+    "contextMenus",
+    "activeTab",
+    "scripting"
+  ],
   "background": {
     "service_worker": "background.js"
   },
-  "action": {
-    "default_title": "Correcteur Gemini Nano",
-    "default_popup": "popup.html"
-  },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
-      "js": ["content.js"],
-      "css": ["style.css"]
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "all_frames": true,
+      "match_origin_as_fallback": true,
+      "run_at": "document_start"
     }
   ]
 }
